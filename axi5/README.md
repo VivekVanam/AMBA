@@ -134,39 +134,10 @@ axi5_credit_endpoint/
 
 ---
 
-## Verification
-
-Stack: **CocoTB (Python)**, **Verilator**, **SystemVerilog Assertions**.
-
-- [x] **SRAM and burst math:** `WSTRB` byte-lane masking, simultaneous read/write, `WRAP` boundary rollover
-- [ ] **Credit starvation:** hold `credit_return = 0`, verify clean stall at `tx_credits == 0` with no packet loss
-- [ ] **Poison injection:** assert `WPOISON` mid-burst, verify SRAM untouched, `SLVERR` returned, `POISON_CNT` incremented
-- [ ] **Atomic hazards:** back-to-back `AtomicADD` to the same address, verify RMW integrity
-
----
-
-## Quick Start
-
-```bash
-# Prerequisites
-sudo apt install verilator
-pip install cocotb pytest
-
-# Lint the RTL
-verilator --lint-only -Wall --top-module axi5_mem_fub rtl/*.sv
-
-# Run CocoTB regression (from tb/, with a cocotb Makefile targeting Verilator)
-cd tb && make SIM=verilator
-```
-
 The RTLDesignSherpa `axi5_slave_wr` / `axi5_slave_rd` sources must be added to the file list when building the full top level.
 
 ---
 
-## Scope Notes
-
-- Address space is 8 KB with no address decode: accesses above 8 KB alias into the SRAM.
-- CSR decode uses `addr[3:0]` only, so registers alias across the 12-bit space.
 
 ## Third-Party IP
 
