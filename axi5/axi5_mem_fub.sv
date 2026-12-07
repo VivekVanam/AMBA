@@ -240,4 +240,248 @@ module axi5_mem_fub #(
         case (wr_state)
             WR_IDLE: begin
                 // Gate ingress with credit availability
+                if (can_accept && fub_axi_awvalid) begin
+                    fub_axi_awready = 1'b1;
+                    wr_addr_load    = 1'b1;
+                    credit_consume  = 1'b1;
+                    wr_next         = WR_DATA;
+                end
+            end
+
+            WR_DATA: begin
+                fub_axi_wready = 1'b1;
+                if (fub_axi_wvalid) begin
+                    // RAS & Poison Firewall check
+                    if (fub_axi_wpoison) begin
+                        sram_wr_en         = 1'b0; // Mask corrupted beat
+                        poison_event_pulse = 1'b1;
+                    end else if (!is_atomic_tx) begin
+                        sram_wr_en         = 1'b1; // Normal write commit
+                    end
+
+                    if (fub_axi_wlast) begin
+                        if (is_atomic_tx && !fub_axi_wpoison && !poison_detected) begin
+                            wr_next = WR_ATOM_READ;
+                        end else begin
+                            wr_next = WR_RESP;
+                        end
+                    end else begin
+                        wr_addr_next = 1'b1;
+                    end
+                end
+            end
+
+            // State 1 of RMW: Issue SRAM Read
+            WR_ATOM_READ: begin
+                wr_next = WR_ATOM_ALU;
+            end
+
+            // State 2 of RMW: SRAM Read data arrives, combinational ALU computes result
+            WR_ATOM_ALU: begin
+                wr_next = WR_ATOM_WRITE;
+            end
+
+            // State 3 of RMW: Commit ALU result back to SRAM
+            WR_ATOM_WRITE: begin
+                sram_wr_en         = 1'b1;
+                sram_wr_data       = alu_result;
+                sram_wr_strb       = atom_wstrb_reg;
+                atomic_event_pulse = 1'b1;
+                wr_next            = WR_RESP;
+            end
+
+            // State 4: Send Write Response & return credit (wait for R-channel if AtomicLoad)
+            WR_RESP: begin
+                if (!is_atomic_load || (rd_state == RD_IDLE)) begin
+                    fub_axi_bvalid = 1'b1;
+                    if (fub_axi_bready) begin
+                        credit_return = 1'b1;
+                        wr_next       = WR_IDLE;
+                    end
+                end
+            end
+
+            default: wr_next = WR_IDLE;
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // Read Control FSM (Handles Normal AR Bursts + AtomicLoad R-Channel Return)
+    // -------------------------------------------------------------------------
+    logic atomic_rd_trigger;
+    assign atomic_rd_trigger = (wr_state == WR_ATOM_WRITE) && is_atomic_load;
+
+    always_ff @(posedge clk or negedge eff_rst_n) begin
+        if (!eff_rst_n) begin
+            rd_state     <= RD_IDLE;
+            arid_reg     <= '0;
+            rd_beats_rem <= 8'd0;
+        end else begin
+            rd_state <= rd_next;
+
+            if (rd_state == RD_IDLE) begin
+                if (atomic_rd_trigger) begin
+                    arid_reg     <= awid_reg;
+                    rd_beats_rem <= 8'd0;
+                end else if (fub_axi_arvalid && fub_axi_arready) begin
+                    arid_reg     <= fub_axi_arid;
+                    rd_beats_rem <= fub_axi_arlen;
+                end
+            end else if (rd_state == RD_DATA && fub_axi_rvalid && fub_axi_rready) begin
+                if (rd_beats_rem > 8'd0) begin
+                    rd_beats_rem <= rd_beats_rem - 8'd1;
+                end
+            end
+        end
+    end
+
+    always_comb begin
+        rd_next         = rd_state;
+        fub_axi_arready = 1'b0;
+        fub_axi_rvalid  = 1'b0;
+        fub_axi_rid     = arid_reg;
+        fub_axi_rdata   = is_atomic_load ? atom_orig_rdata : sram_rd_data;
+        fub_axi_rresp   = 2'b00; // OKAY
+        fub_axi_rlast   = (rd_beats_rem == 8'd0);
+
+        rd_addr_load    = 1'b0;
+        rd_addr_next    = 1'b0;
+
+        // Arbitrate SRAM Port B (Read Port) between Atomic RMW and Read Channel
+        sram_rd_en      = 1'b0;
+        sram_rd_addr    = rd_curr_addr[BYTE_OFFSET_BITS +: SRAM_ADDR_WIDTH];
+
+        if (wr_state == WR_ATOM_READ) begin
+            sram_rd_en   = 1'b1;
+            sram_rd_addr = wr_curr_addr[BYTE_OFFSET_BITS +: SRAM_ADDR_WIDTH];
+        end
+
+        case (rd_state)
+            RD_IDLE: begin
+                if (atomic_rd_trigger) begin
+                    rd_next = RD_DATA; // Data already captured in atom_orig_rdata
+                end else if (fub_enable && fub_axi_arvalid && (wr_state != WR_ATOM_READ)) begin
+                    fub_axi_arready = 1'b1;
+                    rd_addr_load    = 1'b1;
+                    rd_next         = RD_SRAM_WAIT;
+                end
+            end
+
+            RD_SRAM_WAIT: begin
+                if (wr_state != WR_ATOM_READ) begin
+                    sram_rd_en = 1'b1;
+                    rd_next    = RD_DATA;
+                end
+            end
+
+            RD_DATA: begin
+                fub_axi_rvalid = 1'b1;
+                if (fub_axi_rready) begin
+                    if (rd_beats_rem == 8'd0) begin
+                        rd_next = RD_IDLE;
+                    end else begin
+                        rd_addr_next = 1'b1;
+                        rd_next      = RD_SRAM_WAIT;
+                    end
+                end
+            end
+
+            default: rd_next = RD_IDLE;
+        endcase
+    end
+
+    // =========================================================================
+    // Sub-Module Instantiations
+    // =========================================================================
+
+    // 1. Write Burst Address Generator
+    axi5_burst_addr_gen #(
+        .ADDR_WIDTH (AXI_ADDR_WIDTH)
+    ) u_wr_addr_gen (
+        .clk          (clk),
+        .rst_n        (eff_rst_n),
+        .load_en      (wr_addr_load),
+        .start_addr   (fub_axi_awaddr),
+        .burst_len    (fub_axi_awlen),
+        .burst_size   (fub_axi_awsize),
+        .burst_type   (fub_axi_awburst),
+        .next_beat    (wr_addr_next),
+        .current_addr (wr_curr_addr)
+    );
+
+    // 2. Read Burst Address Generator
+    axi5_burst_addr_gen #(
+        .ADDR_WIDTH (AXI_ADDR_WIDTH)
+    ) u_rd_addr_gen (
+        .clk          (clk),
+        .rst_n        (eff_rst_n),
+        .load_en      (rd_addr_load),
+        .start_addr   (fub_axi_araddr),
+        .burst_len    (fub_axi_arlen),
+        .burst_size   (fub_axi_arsize),
+        .burst_type   (fub_axi_arburst),
+        .next_beat    (rd_addr_next),
+        .current_addr (rd_curr_addr)
+    );
+
+    // 3. Hardware Far-Atomic ALU
+    axi5_atomic_alu #(
+        .DATA_WIDTH (AXI_DATA_WIDTH)
+    ) u_atomic_alu (
+        .awatop       (awatop_reg),
+        .mem_data     (sram_rd_data),
+        .operand_data (atom_wdata_reg),
+        .result_data  (alu_result)
+    );
+
+    // 4. 64-bit Dual-Port SRAM (8 KB)
+    dual_port_sram #(
+        .DATA_WIDTH (AXI_DATA_WIDTH),
+        .DEPTH      (SRAM_DEPTH)
+    ) u_sram (
+        .clk     (clk),
+        .wr_en   (sram_wr_en),
+        .wr_addr (sram_wr_addr),
+        .wr_data (sram_wr_data),
+        .wr_strb (sram_wr_strb),
+        .rd_en   (sram_rd_en),
+        .rd_addr (sram_rd_addr),
+        .rd_data (sram_rd_data)
+    );
+
+    // 5. AXI4-Lite Control & Status Register Bank
+    axil_csr_bank #(
+        .ADDR_WIDTH (AXIL_ADDR_WIDTH),
+        .DATA_WIDTH (AXIL_DATA_WIDTH)
+    ) u_csr_bank (
+        .clk                (clk),
+        .rst_n              (rst_n), // Hard reset only so soft_reset bit can auto-clear
+        .s_axil_awaddr      (s_axil_awaddr),
+        .s_axil_awvalid     (s_axil_awvalid),
+        .s_axil_awready     (s_axil_awready),
+        .s_axil_wdata       (s_axil_wdata),
+        .s_axil_wstrb       (s_axil_wstrb),
+        .s_axil_wvalid      (s_axil_wvalid),
+        .s_axil_wready      (s_axil_wready),
+        .s_axil_bresp       (s_axil_bresp),
+        .s_axil_bvalid      (s_axil_bvalid),
+        .s_axil_bready      (s_axil_bready),
+        .s_axil_araddr      (s_axil_araddr),
+        .s_axil_arvalid     (s_axil_arvalid),
+        .s_axil_arready     (s_axil_arready),
+        .s_axil_rdata       (s_axil_rdata),
+        .s_axil_rresp       (s_axil_rresp),
+        .s_axil_rvalid      (s_axil_rvalid),
+        .s_axil_rready      (s_axil_rready),
+        .fub_enable         (fub_enable),
+        .atomic_enable      (atomic_enable),
+        .soft_reset         (soft_reset),
+        .live_tx_credits    (live_tx_credits),
+        .fub_busy           (fub_busy),
+        .poison_event_pulse (poison_event_pulse),
+        .atomic_event_pulse (atomic_event_pulse)
+    );
+
+endmodule
+
 
