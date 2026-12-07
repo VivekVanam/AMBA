@@ -69,6 +69,9 @@ The front-end AXI5 transport is third-party IP used unmodified. Everything behin
 |  | CTRL | STATUS | POISON_CNT | ATOMIC_CNT    |      |
 |  +--------------------------------------------+      |
 +-----------------------------------------------------+
+![Uploading architecture.png…]()
+
+
 ```
 
 ---
