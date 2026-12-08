@@ -1,4 +1,4 @@
-# AXI5 Credit-Controlled Smart Memory Endpoint
+﻿# AXI5 Credit-Controlled Smart Memory Endpoint
 
 A synthesizable **AMBA AXI5 subordinate** with a 64-bit byte-masked SRAM, **credit-based ingress flow control**, a **hardware far-atomic ALU** (`AWATOP`), a **RAS poison firewall** (`WPOISON`), and an **AXI4-Lite CSR bank**.
 
@@ -69,7 +69,6 @@ The front-end AXI5 transport is third-party IP used unmodified. Everything behin
 |  | CTRL | STATUS | POISON_CNT | ATOMIC_CNT    |      |
 |  +--------------------------------------------+      |
 +-----------------------------------------------------+
-![Uploading architecture.png…]()
 
 
 ```
